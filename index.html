@@ -65,10 +65,29 @@ const {useState,useRef,useCallback,useEffect}=React;
 
 const STORAGE_KEYS={saved:"tt_saved",logs:"tt_logs",matches:"tt_matches",presets:"tt_presets",equipment:"tt_equipment",serveOrders:"tt_serveOrders"};
 function loadState(key,fallback){try{const v=localStorage.getItem(key);return v?JSON.parse(v):fallback;}catch(e){return fallback;}}
+/* 書き込めなかったデータは unsavedData に残し、次に書き込みが成功したとき再試行する */
+const unsavedData=new Map();
+let onUnsavedChange=()=>{};
+function tryWrite(key,val){
+  try{localStorage.setItem(key,JSON.stringify(val));unsavedData.delete(key);return true;}
+  catch(e){console.error("保存失敗:",key,e);unsavedData.set(key,val);return false;}
+}
+function writeState(key,val){
+  const ok=tryWrite(key,val);
+  if(ok)[...unsavedData].forEach(([k,v])=>tryWrite(k,v));
+  onUnsavedChange(unsavedData.size>0);
+  return ok;
+}
+/* setter は端末への保存に成功したら true、失敗したら false を返す */
 function usePersist(key,fallback){
   const [val,setVal]=useState(()=>loadState(key,fallback));
-  useEffect(()=>{try{localStorage.setItem(key,JSON.stringify(val));}catch(e){}},[key,val]);
-  return[val,setVal];
+  const latest=useRef(val);
+  const update=useCallback(u=>{
+    const next=typeof u==="function"?u(latest.current):u;
+    latest.current=next;setVal(next);
+    return writeState(key,next);
+  },[key]);
+  return[val,update];
 }
 
 
@@ -154,7 +173,9 @@ const card={background:"rgba(255,255,255,0.05)",borderRadius:14,padding:20,boxSh
 const taStyle={width:"100%",boxSizing:"border-box",background:"rgba(255,255,255,0.06)",border:"1px solid rgba(255,255,255,0.12)",borderRadius:10,padding:"12px 14px",color:"#e2e8f0",fontSize:14,fontFamily:"inherit",lineHeight:1.8,resize:"vertical",outline:"none",minHeight:180};
 const inputStyle={background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.15)",borderRadius:8,padding:"8px 12px",color:"#e2e8f0",fontSize:14,outline:"none",fontFamily:"inherit"};
 
-const today=()=>new Date().toISOString().slice(0,10);
+const today=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;};
+const SAVE_NG="❌ 保存できませんでした";
+const saveBg=(msg)=>!msg?"rgba(34,197,94,0.3)":msg.startsWith("❌")?"rgba(239,68,68,0.5)":"rgba(34,197,94,0.5)";
 
 /* ── Confirm Delete ── */
 function ConfirmDelete({onDelete,label,size}){
@@ -280,13 +301,14 @@ function HomeScreen({onNew,onGallery,onLog,onEquip,onMatchHistory,saved,setSaved
     reader.onload=(ev)=>{
       try{
         const data=JSON.parse(ev.target.result);
-        if(data.saved)setSaved(data.saved);
-        if(data.logs)setLogs(data.logs);
-        if(data.matches)setMatches(data.matches);
-        if(data.presets)setPresets(data.presets);
-        if(data.equipment)setEquipment(data.equipment);
-        if(data.serveOrders)setServeOrders(data.serveOrders);
-        setImportMsg("✅ データを読み込みました");
+        const results=[];
+        if(data.saved)results.push(setSaved(data.saved));
+        if(data.logs)results.push(setLogs(data.logs));
+        if(data.matches)results.push(setMatches(data.matches));
+        if(data.presets)results.push(setPresets(data.presets));
+        if(data.equipment)results.push(setEquipment(data.equipment));
+        if(data.serveOrders)results.push(setServeOrders(data.serveOrders));
+        setImportMsg(results.every(Boolean)?"✅ データを読み込みました":"❌ 読み込みましたが、端末に保存できませんでした");
         setTimeout(()=>setImportMsg(""),3000);
       }catch(err){
         setImportMsg("❌ ファイルの読み込みに失敗しました");
@@ -417,6 +439,15 @@ function HomeScreen({onNew,onGallery,onLog,onEquip,onMatchHistory,saved,setSaved
 function EquipScreen({equipment,setEquipment,logs,onBack}){
   const [racket,setRacket]=useState(equipment.racket||"");
   const [racketNotes,setRacketNotes]=useState(equipment.racketNotes||"");
+  const [racketType,setRacketType]=useState(equipment.racketType||"シェーク");
+  const [foreRubberType,setForeRubberType]=useState(equipment.foreRubberType||"裏ソフト");
+  const [backRubberType,setBackRubberType]=useState(equipment.backRubberType||"裏ソフト");
+  const typeField=(val,set,options)=>(
+    <label style={{display:"flex",flexDirection:"column",gap:4,marginBottom:8}}>
+      <span style={{fontSize:11,color:"#94a3b8"}}>種類</span>
+      <select value={val} onChange={e=>set(e.target.value)} style={inputStyle}>{options.map(o=><option key={o} value={o}>{o}</option>)}</select>
+    </label>
+  );
   const [foreRubber,setForeRubber]=useState(equipment.foreRubber||"");
   const [backRubber,setBackRubber]=useState(equipment.backRubber||"");
   const [foreDate,setForeDate]=useState(equipment.foreDate||today());
@@ -429,13 +460,13 @@ function EquipScreen({equipment,setEquipment,logs,onBack}){
 
   const foreMin=calcRubberHours(logs,equipment.foreDate);
   const backMin=calcRubberHours(logs,equipment.backDate);
-  const [saved,setSaved]=useState(false);
+  const [saveMsg,setSaveMsg]=useState("");
 
   const fmtMin=(m)=>{const h=Math.floor(m/60),mm=m%60;return h>0?(mm>0?`${h}h ${mm}m`:`${h}h`):(mm>0?`${mm}m`:"0m");};
   const fmtDays=(from,to)=>{if(!from||!to)return"";const a=new Date(from+"T00:00:00"),b=new Date(to+"T00:00:00");const d=Math.round((b-a)/(1000*60*60*24));return d>=0?`${d}日間`:"";};
 
   const saveEquip=()=>{
-    setEquipment(prev=>{
+    const ok=setEquipment(prev=>{
       const hist=[...(prev.history||[])];
       // Racket changed
       if(racket!==prev.racket&&prev.racket){
@@ -453,9 +484,9 @@ function EquipScreen({equipment,setEquipment,logs,onBack}){
         const endDate=backDate!==prev.backDate?backDate:today();
         hist.unshift({side:"バック",rubber:prev.backRubber,from:prev.backDate||"不明",to:endDate,usedMin:calcRubberHoursPeriod(logs,prev.backDate,endDate)});
       }
-      return{racket,racketNotes,foreRubber,backRubber,foreDate,backDate,foreThickness:foreThickness==="other"?"":foreThickness,backThickness:backThickness==="other"?"":backThickness,foreNotes,backNotes,racketDate:racket!==prev.racket?today():(prev.racketDate||today()),history:hist.slice(0,50)};
+      return{racketType,foreRubberType,backRubberType,racket,racketNotes,foreRubber,backRubber,foreDate,backDate,foreThickness:foreThickness==="other"?"":foreThickness,backThickness:backThickness==="other"?"":backThickness,foreNotes,backNotes,racketDate:racket!==prev.racket?today():(prev.racketDate||today()),history:hist.slice(0,50)};
     });
-    setSaved(true);setTimeout(()=>setSaved(false),2000);
+    setSaveMsg(ok?"✅ 保存しました":SAVE_NG);setTimeout(()=>setSaveMsg(""),2000);
   };
 
   const deleteHistory=(idx)=>{
@@ -544,6 +575,7 @@ function EquipScreen({equipment,setEquipment,logs,onBack}){
             <span style={{fontSize:12,color:"#94a3b8"}}>🏓 ラケット</span>
             <input type="text" value={racket} onChange={e=>setRacket(e.target.value)} style={inputStyle} placeholder="例: インナーフォース レイヤー ALC"/>
           </label>
+          {typeField(racketType,setRacketType,RACKET_TYPES)}
           <label style={{display:"flex",flexDirection:"column",gap:4,marginBottom:14}}>
             <span style={{fontSize:11,color:"#94a3b8"}}>ラケット備考</span>
             <input type="text" value={racketNotes} onChange={e=>setRacketNotes(e.target.value)} style={inputStyle} placeholder="例: FL、90g、弾みが強い"/>
@@ -554,6 +586,7 @@ function EquipScreen({equipment,setEquipment,logs,onBack}){
               <span style={{fontSize:11,color:"#94a3b8"}}>ラバー名</span>
               <input type="text" value={foreRubber} onChange={e=>setForeRubber(e.target.value)} style={inputStyle} placeholder="例: テナジー05"/>
             </label>
+            {typeField(foreRubberType,setForeRubberType,RUBBER_TYPES)}
             <div style={{display:"flex",gap:8,marginBottom:8}}>
               <label style={{display:"flex",flexDirection:"column",gap:4,flex:1}}>
                 <span style={{fontSize:11,color:"#94a3b8"}}>厚さ</span>
@@ -588,6 +621,7 @@ function EquipScreen({equipment,setEquipment,logs,onBack}){
               <span style={{fontSize:11,color:"#94a3b8"}}>ラバー名</span>
               <input type="text" value={backRubber} onChange={e=>setBackRubber(e.target.value)} style={inputStyle} placeholder="例: ファスターク G-1"/>
             </label>
+            {typeField(backRubberType,setBackRubberType,RUBBER_TYPES)}
             <div style={{display:"flex",gap:8,marginBottom:8}}>
               <label style={{display:"flex",flexDirection:"column",gap:4,flex:1}}>
                 <span style={{fontSize:11,color:"#94a3b8"}}>厚さ</span>
@@ -616,8 +650,8 @@ function EquipScreen({equipment,setEquipment,logs,onBack}){
               <input type="text" value={backNotes} onChange={e=>setBackNotes(e.target.value)} style={inputStyle} placeholder="例: ブロック用、安定感重視"/>
             </label>
           </div>
-          <button onClick={saveEquip} style={{...aBtn,background:saved?"rgba(34,197,94,0.5)":"rgba(34,197,94,0.3)",fontSize:14,padding:"10px 20px",fontWeight:700,width:"100%",minHeight:44,transition:"all 0.3s"}}>{saved?"✅ 保存しました":"💾 保存する"}</button>
-          <div style={{fontSize:11,color:"#475569",textAlign:"center",marginTop:8}}>※ ラバー名や貼り替え日を変更して保存すると履歴タブに記録されます</div>
+          <button onClick={saveEquip} style={{...aBtn,background:saveBg(saveMsg),fontSize:14,padding:"10px 20px",fontWeight:700,width:"100%",minHeight:44,transition:"all 0.3s"}}>{saveMsg||"💾 保存する"}</button>
+          <div style={{fontSize:11,color:"#475569",textAlign:"center",marginTop:8}}>※ ラバー名や貼り替え日を変更して保存すると履歴タブに記録されます<br/>※ 保存した用具は、新しい試合記録に自動で入ります</div>
         </div>
       </>)}
 
@@ -744,7 +778,7 @@ function TacticsCard({t,onOpen,onDelete}){
 }
 
 /* ════════════ PRACTICE LOG ════════════ */
-function LogScreen({logs,setLogs,matches,setMatches,presets,setPresets,onBack}){
+function LogScreen({equipment,logs,setLogs,matches,setMatches,presets,setPresets,onBack}){
   const [calYear,setCalYear]=useState(()=>new Date().getFullYear());
   const [calMonth,setCalMonth]=useState(()=>new Date().getMonth());
   const [view,setView]=useState("calendar"); // "calendar" | "day"
@@ -778,7 +812,7 @@ function LogScreen({logs,setLogs,matches,setMatches,presets,setPresets,onBack}){
   const monthNames=["1月","2月","3月","4月","5月","6月","7月","8月","9月","10月","11月","12月"];
 
   if(view==="day"&&viewDate){
-    return <DayView date={viewDate} logs={logs} setLogs={setLogs} logMap={logMap} matches={matches} setMatches={setMatches} matchMap={matchMap} presets={presets} setPresets={setPresets} onBack={backToCal}/>;
+    return <DayView equipment={equipment} date={viewDate} logs={logs} setLogs={setLogs} logMap={logMap} matches={matches} setMatches={setMatches} matchMap={matchMap} presets={presets} setPresets={setPresets} onBack={backToCal}/>;
   }
 
   return(
@@ -879,10 +913,408 @@ function LogScreen({logs,setLogs,matches,setMatches,presets,setPresets,onBack}){
 /* ════════════ DAY VIEW ════════════ */
 const RUBBER_TYPES=["裏ソフト","表ソフト","粒高","アンチ","一枚","なし"];
 const RACKET_TYPES=["シェーク","日ペン","中ペン"];
+const HANDS=["右利き","左利き"];
+const PLAY_STYLES=["ドライブ型","前陣速攻型","異質攻撃型","ブロック型","カット型","オールラウンド型","その他"];
+/* 用具と選手情報は1人分をまとめて持つ。hand / style は相手・味方、〜Name（商品名）は自分だけで使う */
 const defEquip=()=>({racketType:"シェーク",foreRubber:"裏ソフト",backRubber:"裏ソフト"});
-const emptyMatch=()=>({id:Date.now(),opponent:"",opponent2:"",partner:"",isDoubles:false,games:[{self:0,opp:0}],result:"win",equipment:defEquip(),opponentEquip:defEquip(),partnerEquip:defEquip(),opponent2Equip:defEquip(),notes:""});
+/* 用具管理の「現在の用具」を試合記録の形にする */
+const gearToMatch=(g)=>({racketType:g.racketType||"シェーク",foreRubber:g.foreRubberType||"裏ソフト",backRubber:g.backRubberType||"裏ソフト",racketName:g.racket||"",foreName:g.foreRubber||"",backName:g.backRubber||""});
+const uniqueValues=(list)=>[...new Set(list.map(v=>(v||"").trim()).filter(Boolean))];
+const TOURNAMENT_LIST_ID="tt-tournaments";
+function TournamentOptions({matches}){return <datalist id={TOURNAMENT_LIST_ID}>{uniqueValues(matches.map(m=>m.tournament)).map(t=><option key={t} value={t}/>)}</datalist>;}
 
-function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,setPresets,onBack}){
+function PlayerFields({label,color,eq,onUpdate,borderColor,own}){
+  const e=eq||defEquip();
+  const st={...inputStyle,fontSize:12,padding:"7px 6px",width:"100%",minWidth:0,...(borderColor?{borderColor}:{})};
+  const sel=(field,name,options,fallback,clr)=>(
+    <label style={{display:"flex",flexDirection:"column",gap:3,minWidth:0}}>
+      <span style={{fontSize:10,color:clr||"#64748b"}}>{name}</span>
+      <select value={e[field]||fallback} onChange={ev=>onUpdate(field,ev.target.value)} style={st}>
+        {fallback===""&&<option value="">未入力</option>}
+        {options.map(o=><option key={o} value={o}>{o}</option>)}
+      </select>
+    </label>
+  );
+  const text=(field,ph)=><input type="text" aria-label={ph} value={e[field]||""} onChange={ev=>onUpdate(field,ev.target.value)} style={st} placeholder={ph}/>;
+  return(
+    <div style={{marginBottom:12}}>
+      <span style={{fontSize:12,color,display:"block",marginBottom:4}}>{label}</span>
+      {!own&&(
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6,marginBottom:6}}>
+          {sel("hand","利き手",HANDS,"")}
+          {sel("style","戦型",PLAY_STYLES,"")}
+          <div style={{gridColumn:"1 / -1"}}>{text("note","所属・メモ（同姓同名の見分け用）")}</div>
+        </div>
+      )}
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
+        {sel("racketType","ラケット",RACKET_TYPES,"シェーク")}
+        {sel("foreRubber","F フォア",RUBBER_TYPES,"裏ソフト","#3b82f6")}
+        {sel("backRubber","B バック",RUBBER_TYPES,"裏ソフト","#ef4444")}
+        {own&&<>{text("racketName","ラケット名")}{text("foreName","フォアラバー名")}{text("backName","バックラバー名")}</>}
+      </div>
+    </div>
+  );
+}
+
+function PlayerTags({label,color,eq}){
+  if(!eq)return null;
+  const tag=(bg,clr,txt)=><span style={{fontSize:10,padding:"1px 6px",borderRadius:4,background:bg,color:clr}}>{txt}</span>;
+  const gray="rgba(255,255,255,0.06)",back=eq.backRubber||"裏ソフト";
+  const named=(t,n)=>n?`${t} ${n}`:t;
+  return(
+    <div style={{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}}>
+      <span style={{fontSize:10,color,fontWeight:700,minWidth:28}}>{label}</span>
+      {eq.note&&tag("rgba(234,179,8,0.12)","#fde047",eq.note)}
+      {eq.hand&&tag("rgba(249,115,22,0.15)","#fdba74",eq.hand)}
+      {eq.style&&tag("rgba(139,92,246,0.18)","#c4b5fd",eq.style)}
+      {eq.racketType&&tag(gray,"#94a3b8",named(eq.racketType,eq.racketName))}
+      {eq.foreRubber&&tag("rgba(59,130,246,0.12)","#93c5fd","F:"+named(eq.foreRubber,eq.foreName))}
+      {eq.backRubber&&(back==="なし"?tag(gray,"#64748b","B:なし"):tag("rgba(239,68,68,0.12)","#fca5a5","B:"+named(back,eq.backName)))}
+    </div>
+  );
+}
+
+/* ── 試合検索 ── */
+const EMPTY_SEARCH={name:"",tournament:"",hand:"",style:"",racket:"",rubber:""};
+/* 全角/半角・大文字/小文字・ひらがな/カタカナ・空白の違いを無視して比べる */
+const normText=(v)=>(v||"").normalize("NFKC").toLowerCase().replace(/\s+/g,"").replace(/[ァ-ヶ]/g,c=>String.fromCharCode(c.charCodeAt(0)-0x60));
+function matchesSearch(m,q){
+  const name=normText(q.name);
+  const names=[m.opponent,...(m.isDoubles?[m.opponent2,m.partner]:[])];
+  if(name&&!names.some(n=>normText(n).includes(name)))return false;
+  if(q.tournament&&!normText(m.tournament).includes(normText(q.tournament)))return false;
+  if(!q.hand&&!q.style&&!q.racket&&!q.rubber)return true;
+  // ダブルスでは、同じ1人の相手がすべての条件を満たすこと
+  return opponentsOf(m).some(o=>playerMatches(o.eq,q));
+}
+/* ── 選手の識別 ──
+   用具欄の playerId が同じなら同じ人。playerId がない古い記録は名前で判断する */
+const nameKeyOf=(name)=>"n:"+normText(name);
+const playerKey=(name,eq)=>(eq&&eq.playerId)||nameKeyOf(name);
+const newPlayerId=()=>"p"+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+const PLAYER_SLOTS=[["opponent","opponentEquip"],["opponent2","opponent2Equip"],["partner","partnerEquip"]];
+/* その試合で名前が入っている欄だけ返す */
+const slotsOf=(m)=>PLAYER_SLOTS.filter(([n],i)=>(i===0||m.isDoubles)&&normText(m[n]));
+/* 新しい記録を優先し、空欄だけ古い記録で補う */
+const mergeEq=(newer,older)=>{
+  if(!newer||!older)return newer||older?{...(newer||older)}:null;
+  const r={...older};Object.keys(newer).forEach(k=>{if(newer[k])r[k]=newer[k];});return r;
+};
+/* 編集を始めるとき、今つながっている人を固定する */
+function bindPlayers(m){
+  const r={...m};
+  slotsOf(m).forEach(([n,e])=>{r[e]={...(m[e]||defEquip()),playerId:playerKey(m[n],m[e])};});
+  return r;
+}
+/* 名前を書き換えたら、選んだ人とのつながりを外す。keepInfo=false なら自動で入った情報も消す */
+function changePlayerName(m,n,e,value,keepInfo){
+  const eq=m[e];
+  if(normText(m[n])===normText(value)||!eq||!eq.playerId)return{...m,[n]:value};
+  return{...m,[n]:value,[e]:keepInfo?{...eq,playerId:undefined}:defEquip()};
+}
+/* 保存前の確認。同じ名前の人がいるのに誰か決まっていなければ error を返す */
+function resolvePlayers(list,players){
+  const fresh=new Map();let error="";
+  const resolved=list.map(m=>{
+    const r={...m};
+    slotsOf(m).forEach(([n,e])=>{
+      const eq=m[e]||defEquip(),nk=normText(m[n]),name=m[n].trim();
+      const sameName=players.some(p=>normText(p.name)===nk);
+      if(eq.playerId){
+        if(sameName&&!players.some(p=>p.key===eq.playerId)&&!(eq.note||"").trim())
+          error=error||`「${name}」さんは同じ名前の人がいるので、所属・メモを入力してください`;
+        return;
+      }
+      if(sameName){error=error||`「${name}」さんが登録済みの人か、別の人かを選んでください`;return;}
+      if(!fresh.has(nk))fresh.set(nk,newPlayerId());
+      r[e]={...eq,playerId:fresh.get(nk)};
+    });
+    return r;
+  });
+  return{error,list:resolved};
+}
+/* 指定した人が出ている欄をすべて書き換える */
+const updatePlayer=(matches,key,change)=>matches.map(m=>{
+  const r={...m};
+  slotsOf(m).forEach(([n,e])=>{
+    if(playerKey(m[n],m[e])!==key)return;
+    const c=change(m);if(!c)return;
+    if(c.name)r[n]=c.name;
+    r[e]={...(m[e]||{}),playerId:c.playerId||key,note:c.note};
+  });
+  return r;
+});
+const opponentsOf=(m)=>[{name:m.opponent,eq:m.opponentEquip},...(m.isDoubles?[{name:m.opponent2,eq:m.opponent2Equip}]:[])];
+function playerMatches(eq,q){
+  const e=eq||{};
+  return(!q.hand||e.hand===q.hand)&&(!q.style||e.style===q.style)&&
+    (!q.racket||e.racketType===q.racket)&&(!q.rubber||e.foreRubber===q.rubber||e.backRubber===q.rubber);
+}
+const gameCount=(m)=>{const gs=m.games||[];return{win:gs.filter(g=>g.self>g.opp).length,lose:gs.filter(g=>g.self<g.opp).length};};
+const resultOf=(m)=>{if(m.result)return m.result;const g=gameCount(m);return g.win>g.lose?"win":g.lose>g.win?"lose":"draw";};
+const RESULT_LABEL={win:{text:"勝ち",color:"#22c55e"},lose:{text:"負け",color:"#ef4444"},draw:{text:"引分",color:"#94a3b8"}};
+
+/* 相手1人ごとに成績を集計する。ダブルスの相手は2人それぞれに1試合として数える */
+function buildOpponentStats(matches,q){
+  const people=new Map();
+  const newestFirst=[...matches].sort((a,b)=>(b.date||"").localeCompare(a.date||""));
+  newestFirst.forEach(m=>{
+    if(q.tournament&&!normText(m.tournament).includes(normText(q.tournament)))return;
+    const counted=new Set();
+    opponentsOf(m).forEach(({name,eq})=>{
+      const key=playerKey(name,eq);
+      if(!normText(name)||counted.has(key)||!normText(name).includes(normText(q.name)))return;
+      counted.add(key);
+      if(!people.has(key))people.set(key,{key,name:name.trim(),eq:null,matches:[],win:0,lose:0,draw:0,gameWin:0,gameLose:0,doubles:0});
+      const p=people.get(key),g=gameCount(m);
+      p.eq=mergeEq(p.eq,eq);
+      p.matches.push(m);p[resultOf(m)]++;p.gameWin+=g.win;p.gameLose+=g.lose;if(m.isDoubles)p.doubles++;
+    });
+  });
+  return[...people.values()].filter(p=>playerMatches(p.eq,q))
+    .map(p=>({...p,last:p.matches[0].date||"",rate:p.win+p.lose?Math.round(p.win/(p.win+p.lose)*100):null}));
+}
+/* 過去に対戦した相手・組んだ味方を、最近の順に1人1件でまとめる */
+function knownPlayers(matches){
+  const people=new Map();
+  [...matches].sort((a,b)=>(b.date||"").localeCompare(a.date||"")).forEach(m=>{
+    const list=[...opponentsOf(m),...(m.isDoubles?[{name:m.partner,eq:m.partnerEquip}]:[])];
+    list.forEach(({name,eq})=>{
+      const key=playerKey(name,eq);
+      if(!normText(name))return;
+      const p=people.get(key);
+      if(!p)people.set(key,{key,name:name.trim(),eq:eq?{...eq}:null,last:m.date||""});
+      else p.eq=mergeEq(p.eq,eq);
+    });
+  });
+  return[...people.values()];
+}
+const pickedEquip=(p)=>({...defEquip(),...(p.eq||{}),playerId:p.key});
+const playerInfo=(p)=>p.eq?[p.eq.hand,p.eq.style,p.eq.racketType,p.eq.foreRubber&&`F:${p.eq.foreRubber}`,p.eq.backRubber&&`B:${p.eq.backRubber}`].filter(Boolean).join("・"):"";
+const playerTitle=(p)=>p.name+(p.eq&&p.eq.note?`（${p.eq.note}）`:"");
+function PlayerNameInput({label,value,eq,onChange,onPick,onNew,players,style,placeholder}){
+  const [open,setOpen]=useState(false);
+  const q=normText(value);
+  const hits=open?players.filter(p=>normText(p.name).includes(q)||normText(p.eq&&p.eq.note).includes(q)).slice(0,20):[];
+  const id=eq&&eq.playerId;
+  const sameName=q?players.filter(p=>normText(p.name)===q):[];
+  const known=id&&players.some(p=>p.key===id);
+  const newBtn={...aBtn,width:"100%",textAlign:"left",fontSize:13,padding:"10px 12px",color:"#fde047"};
+  return(<>
+    <div style={{position:"relative"}}>
+      <input type="text" aria-label={label} autoComplete="off" value={value} placeholder={placeholder}
+        onFocus={()=>setOpen(true)} onClick={()=>setOpen(true)} onBlur={()=>setOpen(false)}
+        onKeyDown={e=>{if(e.key==="Escape")setOpen(false);}}
+        onChange={e=>{onChange(e.target.value);setOpen(true);}} style={{...style,width:"100%"}}/>
+      {hits.length>0&&(
+        <div onMouseDown={e=>e.preventDefault()} style={{position:"absolute",top:"calc(100% + 4px)",left:0,right:0,zIndex:50,maxHeight:250,overflowY:"auto",background:"#1e293b",border:"1px solid rgba(255,255,255,0.2)",borderRadius:10,boxShadow:"0 10px 30px rgba(0,0,0,0.5)"}}>
+          <div style={{fontSize:11,color:"#94a3b8",padding:"8px 12px 4px"}}>選ぶと利き手・戦型・用具も入ります</div>
+          {hits.map(p=>(
+            <button key={p.key} type="button" tabIndex={-1} onClick={()=>{onPick(p);setOpen(false);}}
+              style={{display:"block",width:"100%",textAlign:"left",background:"none",border:"none",borderTop:"1px solid rgba(255,255,255,0.08)",color:"#e2e8f0",padding:"10px 12px",cursor:"pointer"}}>
+              <div style={{display:"flex",justifyContent:"space-between",gap:8,alignItems:"baseline"}}>
+                <strong style={{fontSize:14,overflowWrap:"anywhere"}}>{playerTitle(p)}</strong>
+                <span style={{fontSize:11,color:"#94a3b8",flexShrink:0}}>{p.last}</span>
+              </div>
+              <div style={{fontSize:11,color:"#94a3b8",marginTop:2}}>{playerInfo(p)}</div>
+            </button>
+          ))}
+          {sameName.length>0&&<button type="button" onClick={()=>{onNew();setOpen(false);}} style={{...newBtn,borderRadius:0,borderTop:"1px solid rgba(255,255,255,0.08)"}}>＋ 同じ名前の別の人</button>}
+        </div>
+      )}
+    </div>
+    {id&&(known
+      ?<div style={{fontSize:11,color:"#86efac",marginTop:3}}>✓ 登録済みの人の戦績に入ります</div>
+      :<div style={{fontSize:11,color:"#fde047",marginTop:3}}>＋ 新しい人として記録します{sameName.length>0&&"。所属・メモを入力してください"}</div>)}
+    {!id&&sameName.length>0&&(
+      <div role="group" aria-label="同じ名前の人の確認" style={{marginTop:6,padding:10,borderRadius:10,background:"rgba(234,179,8,0.08)",border:"1px solid rgba(234,179,8,0.35)",display:"flex",flexDirection:"column",gap:6}}>
+        <div style={{fontSize:12,color:"#fde047"}}>同じ名前の人が登録されています。どの人ですか？</div>
+        {sameName.map(p=>(
+          <button key={p.key} type="button" onClick={()=>onPick(p)} style={{...aBtn,width:"100%",textAlign:"left",fontSize:13,padding:"10px 12px"}}>
+            {playerTitle(p)}<span style={{display:"block",fontSize:11,color:"#94a3b8",marginTop:2}}>{[p.last,playerInfo(p)].filter(Boolean).join("　")}</span>
+          </button>
+        ))}
+        <button type="button" onClick={onNew} style={newBtn}>＋ 同じ名前の別の人</button>
+      </div>
+    )}
+  </>);
+}
+function PlayerManager({person,matches,setMatches}){
+  const [mode,setMode]=useState(""); // "" | "edit" | "split" | "merge"
+  const note=(person.eq&&person.eq.note)||"";
+  const [name,setName]=useState(person.name);
+  const [keepNote,setKeepNote]=useState(note);
+  const [otherNote,setOtherNote]=useState("");
+  const [picked,setPicked]=useState([]);
+  const [target,setTarget]=useState("");
+  const start=(k)=>{setMode(mode===k?"":k);setName(person.name);setKeepNote(note);setOtherNote("");setPicked([]);setTarget("");};
+  // 検索条件に関係なく、この人が出ている試合すべてを対象にする
+  const all=matches.filter(m=>slotsOf(m).some(([n,e])=>playerKey(m[n],m[e])===person.key)).sort((a,b)=>(b.date||"").localeCompare(a.date||""));
+  const others=knownPlayers(matches).filter(p=>p.key!==person.key)
+    .sort((a,b)=>(normText(b.name)===normText(person.name))-(normText(a.name)===normText(person.name)));
+  const other=others.find(p=>p.key===target);
+  const saveEdit=()=>{setMatches(l=>updatePlayer(l,person.key,()=>({name:name.trim(),note:keepNote.trim()})));setMode("");};
+  const split=()=>{
+    const id=newPlayerId(),ids=new Set(picked);
+    setMatches(l=>updatePlayer(l,person.key,m=>ids.has(m.id)?{playerId:id,note:otherNote.trim()}:{note:keepNote.trim()}));
+    setMode("");
+  };
+  const merge=()=>{
+    const c={name:person.name,playerId:person.key,note:note||(other.eq&&other.eq.note)||""};
+    setMatches(l=>updatePlayer(updatePlayer(l,person.key,()=>c),other.key,()=>c));
+    setMode("");
+  };
+  const tab=(k,l)=><button onClick={()=>start(k)} aria-pressed={mode===k} style={{...aBtn,flex:1,fontSize:11,padding:"9px 4px",fontWeight:700,background:mode===k?"rgba(59,130,246,0.3)":"rgba(255,255,255,0.06)"}}>{l}</button>;
+  const field=(l,v,set,ph)=>(
+    <label style={{display:"flex",flexDirection:"column",gap:3}}>
+      <span style={{fontSize:11,color:"#94a3b8"}}>{l}</span>
+      <input type="text" value={v} onChange={e=>set(e.target.value)} placeholder={ph} style={{...inputStyle,width:"100%"}}/>
+    </label>
+  );
+  const go=(l,fn,disabled)=><button onClick={fn} disabled={disabled} style={{...aBtn,background:"rgba(34,197,94,0.3)",fontSize:13,padding:"10px 14px",fontWeight:700,opacity:disabled?0.4:1,cursor:disabled?"default":"pointer"}}>{l}</button>;
+  return(
+    <div style={{borderTop:"1px solid rgba(255,255,255,0.08)",padding:"10px 0"}}>
+      <div style={{display:"flex",gap:6}}>
+        {tab("edit","名前・所属を変更")}
+        {all.length>1&&tab("split","別の人に分ける")}
+        {others.length>0&&tab("merge","同じ人をまとめる")}
+      </div>
+      {mode&&<div style={{display:"flex",flexDirection:"column",gap:10,marginTop:12}}>
+        {mode==="edit"&&<>
+          {field("名前",name,setName,"")}
+          {field("所属・メモ",keepNote,setKeepNote,"例: ○○クラブ")}
+          {go("保存する",saveEdit,!normText(name))}
+        </>}
+        {mode==="split"&&<>
+          <div style={{fontSize:12,color:"#cbd5e1"}}>別の人の試合にチェックを入れてください</div>
+          {all.map(m=>{
+            const partner=m.isDoubles&&normText(m.partner)&&playerKey(m.partner,m.partnerEquip)===person.key;
+            const r=RESULT_LABEL[resultOf(m)];
+            return(
+              <label key={m.id} style={{display:"flex",gap:10,alignItems:"center",fontSize:13,padding:"8px 10px",borderRadius:8,background:"rgba(255,255,255,0.05)",cursor:"pointer"}}>
+                <input type="checkbox" checked={picked.includes(m.id)} onChange={e=>setPicked(p=>e.target.checked?[...p,m.id]:p.filter(i=>i!==m.id))} style={{width:20,height:20,flexShrink:0}}/>
+                <span><span style={{color:r.color,fontWeight:700}}>{r.text}</span> {m.date} {m.tournament}{partner?"（味方）":m.isDoubles?"（ダブルス）":""}</span>
+              </label>
+            );
+          })}
+          {field("チェックした人の所属・メモ（必須）",otherNote,setOtherNote,"例: △△高校")}
+          {field("残る人の所属・メモ",keepNote,setKeepNote,"例: ○○クラブ")}
+          {go(`${picked.length}試合を別の人に分ける`,split,!picked.length||picked.length===all.length||!otherNote.trim())}
+          {picked.length===all.length&&<div style={{fontSize:11,color:"#fca5a5"}}>すべての試合は選べません。1試合以上残してください</div>}
+        </>}
+        {mode==="merge"&&<>
+          <label style={{display:"flex",flexDirection:"column",gap:3}}>
+            <span style={{fontSize:11,color:"#94a3b8"}}>「{playerTitle(person)}」と同じ人</span>
+            <select value={target} onChange={e=>setTarget(e.target.value)} style={{...inputStyle,width:"100%"}}>
+              <option value="">選んでください</option>
+              {others.map(p=><option key={p.key} value={p.key}>{playerTitle(p)}</option>)}
+            </select>
+          </label>
+          {other&&<div style={{fontSize:12,color:"#cbd5e1"}}>「{playerTitle(other)}」の戦績を「{playerTitle(person)}」に移し、名前もそろえます。</div>}
+          {go("1人にまとめる",merge,!other)}
+        </>}
+      </div>}
+    </div>
+  );
+}
+const OPPONENT_SORTS=[
+  {k:"count",l:"対戦数順",f:(a,b)=>b.matches.length-a.matches.length},
+  {k:"recent",l:"最近の順",f:()=>0},
+  {k:"weak",l:"勝率が低い順",f:(a,b)=>(a.rate??101)-(b.rate??101)||b.lose-a.lose},
+];
+function OpponentStats({people,matches,setMatches}){
+  const [sort,setSort]=useState("count");
+  const [openKey,setOpenKey]=useState(null);
+  // 同順位は最近対戦した相手を先にする
+  const list=[...people].sort((a,b)=>OPPONENT_SORTS.find(o=>o.k===sort).f(a,b)||b.last.localeCompare(a.last));
+  return(<>
+    <div style={{display:"flex",gap:4,marginBottom:16}}>
+      {OPPONENT_SORTS.map(o=>(
+        <button key={o.k} onClick={()=>setSort(o.k)} style={{...bBtn,fontSize:12,padding:"8px 4px",fontWeight:700,flex:1,
+          background:sort===o.k?"rgba(148,163,184,0.2)":"rgba(255,255,255,0.06)",
+          border:sort===o.k?"1px solid rgba(148,163,184,0.4)":"1px solid transparent",color:sort===o.k?"#e2e8f0":"#64748b"}}>{o.l}</button>
+      ))}
+    </div>
+    {list.length===0&&<div style={{...card,textAlign:"center",padding:40,color:"#64748b",fontSize:14}}>該当する相手がいません</div>}
+    <div style={{display:"flex",flexDirection:"column",gap:10}}>
+      {list.map(p=>{
+        const open=openKey===p.key;
+        return(
+          <div key={p.key} style={{...card,padding:0,overflow:"hidden"}}>
+            <button aria-expanded={open} onClick={()=>setOpenKey(open?null:p.key)}
+              style={{width:"100%",background:"none",border:"none",color:"#e2e8f0",textAlign:"left",cursor:"pointer",padding:14}}>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10}}>
+                <span style={{fontSize:16,fontWeight:700,minWidth:0,overflowWrap:"anywhere"}}>{p.name}{p.eq&&p.eq.note&&<span style={{fontSize:12,fontWeight:400,color:"#fde047"}}>（{p.eq.note}）</span>}</span>
+                <span style={{flexShrink:0,fontSize:13,color:"#94a3b8"}}>勝率 <strong style={{fontSize:20,color:p.rate===null?"#94a3b8":p.rate>=50?"#22c55e":"#ef4444"}}>{p.rate===null?"-":p.rate+"%"}</strong></span>
+              </div>
+              <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"baseline",margin:"4px 0 8px",fontSize:12,color:"#94a3b8"}}>
+                <strong style={{fontSize:14,color:"#e2e8f0"}}>{p.win}勝{p.lose}敗{p.draw>0&&`${p.draw}分`}</strong>
+                <span>ゲーム {p.gameWin}-{p.gameLose}</span>
+                {p.doubles>0&&<span>うちダブルス {p.doubles}試合</span>}
+                <span>最終 {p.last||"不明"}</span>
+              </div>
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end",gap:8}}>
+                <div>{p.eq&&<PlayerTags label="情報" color="#f97316" eq={{...p.eq,note:""}}/>}</div>
+                <span style={{flexShrink:0,fontSize:11,color:"#64748b"}}>{open?"▲ 閉じる":"▼ 履歴"}</span>
+              </div>
+            </button>
+            {open&&(
+              <div style={{padding:"0 14px 6px"}}>
+                <PlayerManager person={p} matches={matches} setMatches={setMatches}/>
+                {p.matches.map(m=>{
+                  const r=RESULT_LABEL[resultOf(m)],g=gameCount(m);
+                  return(
+                    <div key={m.id} style={{borderTop:"1px solid rgba(255,255,255,0.08)",padding:"10px 0",fontSize:12,color:"#94a3b8"}}>
+                      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+                        <strong style={{color:r.color,fontSize:13}}>{r.text}</strong>
+                        {(g.win>0||g.lose>0)&&<strong style={{color:"#e2e8f0",fontSize:13}}>{g.win}-{g.lose}</strong>}
+                        <span>{m.date}</span>
+                        {m.tournament&&<span style={{color:"#eab308"}}>🏟️ {m.tournament}</span>}
+                      </div>
+                      {m.isDoubles&&<div style={{marginTop:3}}>ダブルス: {[m.opponent,m.opponent2].filter(Boolean).join(" / ")}{m.partner&&`（味方: ${m.partner}）`}</div>}
+                      {(g.win>0||g.lose>0)&&<div style={{marginTop:3}}>{m.games.map(x=>`${x.self}-${x.opp}`).join(" / ")}</div>}
+                      {m.notes&&<div style={{marginTop:4,color:"#cbd5e1",whiteSpace:"pre-wrap",lineHeight:1.6}}>{m.notes}</div>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  </>);
+}
+function MatchSearch({query,setQuery,count,unit="件"}){
+  const active=Object.values(query).some(Boolean);
+  const set=(k,v)=>setQuery(p=>({...p,[k]:v}));
+  const st=(k)=>({...inputStyle,fontSize:13,padding:"9px 10px",width:"100%",minWidth:0,...(query[k]?{borderColor:"#3b82f6"}:{})});
+  const sel=(k,name,options)=>(
+    <select aria-label={name} value={query[k]} onChange={e=>set(k,e.target.value)} style={st(k)}>
+      <option value="">{name}: 指定なし</option>
+      {options.map(o=><option key={o} value={o}>{o}</option>)}
+    </select>
+  );
+  return(
+    <div style={{...card,padding:14,marginBottom:16}}>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+        <input type="text" aria-label="名前で検索" value={query.name} onChange={e=>set("name",e.target.value)} style={st("name")} placeholder="🔍 名前"/>
+        <input type="text" aria-label="大会名で検索" list={TOURNAMENT_LIST_ID} value={query.tournament} onChange={e=>set("tournament",e.target.value)} style={st("tournament")} placeholder="🔍 大会名"/>
+        {sel("hand","利き手",HANDS)}
+        {sel("style","戦型",PLAY_STYLES)}
+        {sel("racket","ラケット",RACKET_TYPES)}
+        {sel("rubber","ラバー",RUBBER_TYPES)}
+      </div>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginTop:10,minHeight:30}}>
+        <span style={{fontSize:11,color:"#94a3b8"}}>{active?`${count}${unit}見つかりました`:"利き手・戦型・用具は相手の情報で検索します"}</span>
+        {active&&<button onClick={()=>setQuery(EMPTY_SEARCH)} style={{...aBtn,fontSize:12,padding:"6px 12px",flexShrink:0}}>条件をクリア</button>}
+      </div>
+    </div>
+  );
+}
+const emptyMatch=()=>({id:Date.now(),opponent:"",opponent2:"",partner:"",isDoubles:false,games:[{self:0,opp:0}],result:"win",equipment:defEquip(),opponentEquip:defEquip(),partnerEquip:defEquip(),opponent2Equip:defEquip(),notes:"",tournament:""});
+
+function DayView({equipment,date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,setPresets,onBack}){
   const dayLogs=logMap[date]||[];
   const dayMatches=matchMap[date]||[];
   const [tab,setTab]=useState("practice");
@@ -899,7 +1331,14 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
   const [newContentPreset,setNewContentPreset]=useState("");
 
   // Match form
-  const [matchList,setMatchList]=useState([emptyMatch()]);
+  const newMatch=(tournament="")=>({...emptyMatch(),equipment:gearToMatch(equipment),tournament});
+  const [matchList,setMatchList]=useState(()=>[newMatch()]);
+  const players=knownPlayers(matches);
+  const [checkPlayers,setCheckPlayers]=useState(false);
+  const playerError=checkPlayers?resolvePlayers(matchList.filter(m=>m.opponent.trim()),players).error:"";
+  const renamePlayer=(listIdx,n,e,v)=>setMatchList(l=>l.map((m,i)=>i===listIdx?changePlayerName(m,n,e,v,editMatchIdx>=0):m));
+  const markNewPlayer=(listIdx,e)=>setMatchList(l=>l.map((m,i)=>i===listIdx?{...m,[e]:{...(m[e]||defEquip()),playerId:newPlayerId()}}:m));
+  const pickPlayer=(listIdx,nameKey,equipKey,p)=>setMatchList(l=>l.map((m,i)=>i===listIdx?{...m,[nameKey]:p.name,[equipKey]:pickedEquip(p)}:m));
   const [editMatchIdx,setEditMatchIdx]=useState(-1);
   const [showForm,setShowForm]=useState(true);
 
@@ -921,7 +1360,7 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
   const addGame=(listIdx)=>setMatchList(p=>p.map((m,i)=>i===listIdx?{...m,games:[...m.games,{self:0,opp:0}]}:m));
   const removeGame=(listIdx,gi)=>setMatchList(p=>p.map((m,i)=>i===listIdx?{...m,games:m.games.filter((_,j)=>j!==gi)}:m));
   const updateGame=(listIdx,gi,field,val)=>setMatchList(p=>p.map((m,i)=>i===listIdx?{...m,games:m.games.map((g,j)=>j===gi?{...g,[field]:Number(val)||0}:g)}:m));
-  const addMatchSlot=()=>setMatchList(p=>[...p,emptyMatch()]);
+  const addMatchSlot=()=>setMatchList(p=>[...p,newMatch(p.length?p[p.length-1].tournament:"")]);
   const removeMatchSlot=(listIdx)=>setMatchList(p=>p.filter((_,i)=>i!==listIdx));
 
   const saveAllMatches=()=>{
@@ -936,11 +1375,11 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
     } else {
       setMatches(p=>[...entries,...p]);
     }
-    setMatchList([emptyMatch()]);setShowForm(false);
+    setMatchList([newMatch()]);setShowForm(false);
   };
   const startEditAllDayMatches=()=>{
     if(dayMatches.length===0)return;
-    setMatchList(dayMatches.map(m=>({...m,games:m.games||[{self:0,opp:0}],equipment:m.equipment||{foreRubber:"裏ソフト",backRubber:"裏ソフト",racket:""}})));
+    setCheckPlayers(false);setMatchList(dayMatches.map(bindPlayers).map(m=>({...m,games:m.games||[{self:0,opp:0}],equipment:m.equipment||{foreRubber:"裏ソフト",backRubber:"裏ソフト",racket:""}})));
     setEditMatchIdx(0);setShowForm(true);setTab("match");
   };
   const deleteDayMatch=(idx)=>{setMatches(p=>p.filter((_,j)=>j!==idx));};
@@ -1163,29 +1602,14 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
                   {m.isDoubles&&<span style={{fontSize:11,padding:"2px 8px",borderRadius:8,background:"rgba(234,179,8,0.12)",color:"#eab308",border:"1px solid rgba(234,179,8,0.2)"}}>ダブルス</span>}
                   {m.partner&&<span style={{fontSize:11,padding:"2px 8px",borderRadius:8,background:"rgba(34,197,94,0.12)",color:"#22c55e",border:"1px solid rgba(34,197,94,0.2)"}}>味方: {m.partner}</span>}
                 </div>)}
+                {m.tournament&&<div style={{fontSize:12,color:"#eab308",marginBottom:4}}>🏟️ {m.tournament}</div>}
                 {gs.length>0&&<div style={{fontSize:12,color:"#64748b",marginBottom:4}}>ゲームスコア: {scoreStr(gs)}</div>}
-                {(()=>{
-                  const EquipBadges=({label,color,eq})=>{
-                    if(!eq)return null;
-                    return(
-                      <div style={{display:"flex",gap:5,flexWrap:"wrap",alignItems:"center"}}>
-                        <span style={{fontSize:10,color,fontWeight:700,minWidth:28}}>{label}</span>
-                        {eq.racketType&&<span style={{fontSize:10,padding:"1px 6px",borderRadius:4,background:"rgba(255,255,255,0.06)",color:"#94a3b8"}}>{eq.racketType}</span>}
-                        <span style={{fontSize:10,padding:"1px 6px",borderRadius:4,background:"rgba(59,130,246,0.12)",color:"#93c5fd"}}>F:{eq.foreRubber||"裏ソフト"}</span>
-                        {(eq.backRubber||"裏ソフト")!=="なし"&&<span style={{fontSize:10,padding:"1px 6px",borderRadius:4,background:"rgba(239,68,68,0.12)",color:"#fca5a5"}}>B:{eq.backRubber||"裏ソフト"}</span>}
-                        {(eq.backRubber||"裏ソフト")==="なし"&&<span style={{fontSize:10,padding:"1px 6px",borderRadius:4,background:"rgba(255,255,255,0.06)",color:"#64748b"}}>B:なし</span>}
-                      </div>
-                    );
-                  };
-                  return(
-                    <div style={{display:"flex",flexDirection:"column",gap:3,marginBottom:4}}>
-                      <EquipBadges label="自分" color="#94a3b8" eq={m.equipment}/>
-                      <EquipBadges label="相手" color="#f97316" eq={m.opponentEquip}/>
-                      {m.isDoubles&&<EquipBadges label="味方" color="#22c55e" eq={m.partnerEquip}/>}
-                      {m.isDoubles&&<EquipBadges label="相手②" color="#f97316" eq={m.opponent2Equip}/>}
-                    </div>
-                  );
-                })()}
+                <div style={{display:"flex",flexDirection:"column",gap:3,marginBottom:4}}>
+                  <PlayerTags label="自分" color="#94a3b8" eq={m.equipment}/>
+                  <PlayerTags label="相手" color="#f97316" eq={m.opponentEquip}/>
+                  {m.isDoubles&&<PlayerTags label="味方" color="#22c55e" eq={m.partnerEquip}/>}
+                  {m.isDoubles&&<PlayerTags label="相手②" color="#f97316" eq={m.opponent2Equip}/>}
+                </div>
                 {m.notes&&<div style={{fontSize:13,color:"#cbd5e1",whiteSpace:"pre-wrap",lineHeight:1.7,marginTop:4}}>{m.notes}</div>}
               </div>);
             })}
@@ -1194,7 +1618,7 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
 
         {/* Add / Edit form */}
         {(!showForm&&dayMatches.length>0)?(
-          <button onClick={()=>{setMatchList([emptyMatch()]);setEditMatchIdx(-1);setShowForm(true);}}
+          <button onClick={()=>{setMatchList([newMatch()]);setEditMatchIdx(-1);setShowForm(true);}}
             style={{...card,border:"2px dashed rgba(234,179,8,0.3)",cursor:"pointer",textAlign:"center",padding:16,color:"#eab308",fontWeight:700,fontSize:14,width:"100%",background:"rgba(234,179,8,0.04)"}}>
             ➕ 試合記録を追加する
           </button>
@@ -1202,6 +1626,7 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
           <div style={{...card,borderTop:"3px solid #eab308"}}>
             <div style={{fontSize:15,fontWeight:700,marginBottom:14,color:"#eab308"}}>{editMatchIdx>=0?"✏️ 試合記録を編集":"🏆 試合記録を追加"}</div>
 
+            <TournamentOptions matches={matches}/>
             {matchList.map((match,mi)=>(
               <div key={match.id} style={{padding:14,marginBottom:12,borderRadius:10,background:"rgba(234,179,8,0.04)",border:"1px solid rgba(234,179,8,0.15)"}}>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
@@ -1225,71 +1650,40 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
                   </button>
                 </div>
 
-                {/* Opponent */}
                 <label style={{display:"flex",flexDirection:"column",gap:4,marginBottom:10}}>
-                  <span style={{fontSize:12,color:"#94a3b8"}}>{match.isDoubles?"対戦相手①":"対戦相手"}</span>
-                  <input type="text" value={match.opponent} onChange={e=>updateMatch(mi,"opponent",e.target.value)}
-                    style={inputStyle} placeholder="名前 / チーム名"/>
+                  <span style={{fontSize:12,color:"#94a3b8"}}>大会名</span>
+                  <input type="text" list={TOURNAMENT_LIST_ID} value={match.tournament||""} onChange={e=>updateMatch(mi,"tournament",e.target.value)}
+                    style={inputStyle} placeholder="例: 市民大会、練習試合"/>
                 </label>
+
+                {/* Opponent */}
+                <div style={{display:"flex",flexDirection:"column",gap:4,marginBottom:10}}>
+                  <span style={{fontSize:12,color:"#94a3b8"}}>{match.isDoubles?"対戦相手①":"対戦相手"}</span>
+                  <PlayerNameInput label="対戦相手" players={players} value={match.opponent} eq={match.opponentEquip} onNew={()=>markNewPlayer(mi,"opponentEquip")} onChange={v=>renamePlayer(mi,"opponent","opponentEquip",v)}
+                    onPick={p=>pickPlayer(mi,"opponent","opponentEquip",p)} style={inputStyle} placeholder="名前 / チーム名（過去の相手を検索）"/>
+                </div>
 
                 {/* Doubles fields */}
                 {match.isDoubles&&(<>
-                  <label style={{display:"flex",flexDirection:"column",gap:4,marginBottom:10}}>
+                  <div style={{display:"flex",flexDirection:"column",gap:4,marginBottom:10}}>
                     <span style={{fontSize:12,color:"#94a3b8"}}>対戦相手②</span>
-                    <input type="text" value={match.opponent2||""} onChange={e=>updateMatch(mi,"opponent2",e.target.value)}
-                      style={inputStyle} placeholder="ペアの相手"/>
-                  </label>
-                  <label style={{display:"flex",flexDirection:"column",gap:4,marginBottom:10}}>
+                    <PlayerNameInput label="対戦相手②" players={players} value={match.opponent2||""} eq={match.opponent2Equip} onNew={()=>markNewPlayer(mi,"opponent2Equip")} onChange={v=>renamePlayer(mi,"opponent2","opponent2Equip",v)}
+                    onPick={p=>pickPlayer(mi,"opponent2","opponent2Equip",p)} style={inputStyle} placeholder="ペアの相手"/>
+                  </div>
+                  <div style={{display:"flex",flexDirection:"column",gap:4,marginBottom:10}}>
                     <span style={{fontSize:12,color:"#22c55e"}}>味方（パートナー）</span>
-                    <input type="text" value={match.partner||""} onChange={e=>updateMatch(mi,"partner",e.target.value)}
-                      style={{...inputStyle,borderColor:"rgba(34,197,94,0.3)"}} placeholder="自分のペア"/>
-                  </label>
+                    <PlayerNameInput label="味方" players={players} value={match.partner||""} eq={match.partnerEquip} onNew={()=>markNewPlayer(mi,"partnerEquip")} onChange={v=>renamePlayer(mi,"partner","partnerEquip",v)}
+                    onPick={p=>pickPlayer(mi,"partner","partnerEquip",p)} style={{...inputStyle,borderColor:"rgba(34,197,94,0.3)"}} placeholder="自分のペア"/>
+                  </div>
                 </>)}
 
-                {/* Equipment helper */}
-                {(()=>{
-                  const EquipBlock=({label,color,equip,onUpdate,borderColor})=>{
-                    const eq=equip||defEquip();
-                    return(
-                      <div style={{marginBottom:10}}>
-                        <span style={{fontSize:12,color,display:"block",marginBottom:4}}>{label}</span>
-                        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6}}>
-                          <label style={{display:"flex",flexDirection:"column",gap:3}}>
-                            <span style={{fontSize:10,color:"#64748b"}}>ラケット</span>
-                            <select value={eq.racketType||"シェーク"} onChange={e=>onUpdate("racketType",e.target.value)}
-                              style={{...inputStyle,fontSize:11,padding:"5px 4px",...(borderColor?{borderColor}:{})}}>
-                              {RACKET_TYPES.map(r=><option key={r} value={r}>{r}</option>)}
-                            </select>
-                          </label>
-                          <label style={{display:"flex",flexDirection:"column",gap:3}}>
-                            <span style={{fontSize:10,color:"#3b82f6"}}>F フォア</span>
-                            <select value={eq.foreRubber||"裏ソフト"} onChange={e=>onUpdate("foreRubber",e.target.value)}
-                              style={{...inputStyle,fontSize:11,padding:"5px 4px",...(borderColor?{borderColor}:{})}}>
-                              {RUBBER_TYPES.map(r=><option key={r} value={r}>{r}</option>)}
-                            </select>
-                          </label>
-                          <label style={{display:"flex",flexDirection:"column",gap:3}}>
-                            <span style={{fontSize:10,color:"#ef4444"}}>B バック</span>
-                            <select value={eq.backRubber||"裏ソフト"} onChange={e=>onUpdate("backRubber",e.target.value)}
-                              style={{...inputStyle,fontSize:11,padding:"5px 4px",...(borderColor?{borderColor}:{})}}>
-                              {RUBBER_TYPES.map(r=><option key={r} value={r}>{r}</option>)}
-                            </select>
-                          </label>
-                        </div>
-                      </div>
-                    );
-                  };
-                  return(<>
-                    <EquipBlock label="自分の用具" color="#94a3b8" equip={match.equipment} onUpdate={(f,v)=>updateEquip(mi,f,v)}/>
-                    {match.isDoubles&&(
-                      <EquipBlock label={`味方の用具${match.partner?` (${match.partner})`:""}`} color="#22c55e" equip={match.partnerEquip} onUpdate={(f,v)=>updatePartnerEquip(mi,f,v)} borderColor="rgba(34,197,94,0.3)"/>
-                    )}
-                    <EquipBlock label={`相手の用具${!match.isDoubles?"":match.opponent?` (${match.opponent})`:""}`} color="#f97316" equip={match.opponentEquip} onUpdate={(f,v)=>updateOpponentEquip(mi,f,v)} borderColor="rgba(249,115,22,0.3)"/>
-                    {match.isDoubles&&(
-                      <EquipBlock label={`相手②の用具${match.opponent2?` (${match.opponent2})`:""}`} color="#f97316" equip={match.opponent2Equip} onUpdate={(f,v)=>updateOpp2Equip(mi,f,v)} borderColor="rgba(249,115,22,0.3)"/>
-                    )}
-                  </>);
-                })()}
+                {/* Players */}
+                <PlayerFields label={`相手の情報${match.isDoubles&&match.opponent?` (${match.opponent})`:""}`} color="#f97316" eq={match.opponentEquip} onUpdate={(f,v)=>updateOpponentEquip(mi,f,v)} borderColor="rgba(249,115,22,0.3)"/>
+                {match.isDoubles&&(<>
+                  <PlayerFields label={`相手②の情報${match.opponent2?` (${match.opponent2})`:""}`} color="#f97316" eq={match.opponent2Equip} onUpdate={(f,v)=>updateOpp2Equip(mi,f,v)} borderColor="rgba(249,115,22,0.3)"/>
+                  <PlayerFields label={`味方の情報${match.partner?` (${match.partner})`:""}`} color="#22c55e" eq={match.partnerEquip} onUpdate={(f,v)=>updatePartnerEquip(mi,f,v)} borderColor="rgba(34,197,94,0.3)"/>
+                </>)}
+                <PlayerFields own label={editMatchIdx>=0?"自分の用具":"自分の用具（用具管理から自動入力）"} color="#94a3b8" eq={match.equipment} onUpdate={(f,v)=>updateEquip(mi,f,v)}/>
 
                 {/* Game scores */}
                 <div style={{marginBottom:10}}>
@@ -1340,9 +1734,13 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
               ＋ もう1試合追加
             </button>
 
+            {playerError&&<div role="alert" style={{fontSize:13,color:"#fca5a5",marginBottom:10}}>⚠️ {playerError}</div>}
             <div style={{display:"flex",gap:8}}>
               <button onClick={()=>{
-                const updated=matchList.map(m=>{const r=m.games.some(g=>g.self>0||g.opp>0)?calcResult(m.games):m.result;return{...m,result:r};});
+                const checked=resolvePlayers(matchList,players);
+                if(resolvePlayers(matchList.filter(m=>m.opponent.trim()),players).error){setCheckPlayers(true);return;}
+                setCheckPlayers(false);
+                const updated=checked.list.map(m=>{const r=m.games.some(g=>g.self>0||g.opp>0)?calcResult(m.games):m.result;return{...m,result:r};});
                 setMatchList(updated);
                 setTimeout(()=>{
                   const valid=updated.filter(m=>m.opponent.trim());
@@ -1350,12 +1748,12 @@ function DayView({date,logs,setLogs,logMap,matches,setMatches,matchMap,presets,s
                   const entries=valid.map(m=>({...m,id:Date.now()+Math.random(),date,result:m.games.some(g=>g.self>0||g.opp>0)?calcResult(m.games):m.result}));
                   if(editMatchIdx>=0){const dayIds=new Set(dayMatches.map(dm=>dm.id));setMatches(p=>[...p.filter(m=>!dayIds.has(m.id)),...entries]);}
                   else setMatches(p=>[...entries,...p]);
-                  setMatchList([emptyMatch()]);setShowForm(false);setEditMatchIdx(-1);
+                  setMatchList([newMatch()]);setShowForm(false);setEditMatchIdx(-1);
                 },0);
               }} style={{...aBtn,background:"rgba(234,179,8,0.25)",border:"1px solid rgba(234,179,8,0.4)",fontSize:14,padding:"8px 20px",fontWeight:700,color:"#eab308"}}>
                 {editMatchIdx>=0?"更新":"すべて記録する"}
               </button>
-              <button onClick={()=>{setMatchList([emptyMatch()]);setShowForm(dayMatches.length===0);setEditMatchIdx(-1);}} style={{...aBtn,fontSize:14,padding:"8px 16px"}}>キャンセル</button>
+              <button onClick={()=>{setCheckPlayers(false);setMatchList([newMatch()]);setShowForm(dayMatches.length===0);setEditMatchIdx(-1);}} style={{...aBtn,fontSize:14,padding:"8px 16px"}}>キャンセル</button>
             </div>
           </div>
         )}
@@ -1592,9 +1990,9 @@ function ServeOrderScreen({saved,serveOrders,setServeOrders,onBack}){
   const saveOrder=()=>{
     if(serveList.length===0)return;
     const entry={id:editingId||Date.now(),title:orderTitle||"サーブ順",memo:orderMemo,items:serveList.map(s=>({id:s.id,title:s.title})),date:today()};
-    if(editingId){setServeOrders(p=>p.map(o=>o.id===editingId?entry:o));}
-    else{setServeOrders(p=>[entry,...p]);setEditingId(entry.id);}
-    setSaveMsg("✅ 保存しました");setTimeout(()=>setSaveMsg(""),2000);
+    const ok=setServeOrders(p=>editingId?p.map(o=>o.id===editingId?entry:o):[entry,...p]);
+    if(!editingId)setEditingId(entry.id);
+    setSaveMsg(ok?"✅ 保存しました":SAVE_NG);setTimeout(()=>setSaveMsg(""),2000);
   };
   const loadOrder=(order)=>{
     const items=order.items.map(item=>{
@@ -1737,7 +2135,7 @@ function ServeOrderScreen({saved,serveOrders,setServeOrders,onBack}){
           )}
 
           {/* Save button */}
-          <button onClick={saveOrder} style={{...aBtn,background:saveMsg?"rgba(34,197,94,0.5)":"rgba(34,197,94,0.3)",fontSize:15,padding:"12px 20px",fontWeight:700,width:"100%",minHeight:48,borderRadius:12,transition:"all 0.3s",marginBottom:16}}>
+          <button onClick={saveOrder} style={{...aBtn,background:saveBg(saveMsg),fontSize:15,padding:"12px 20px",fontWeight:700,width:"100%",minHeight:48,borderRadius:12,transition:"all 0.3s",marginBottom:16}}>
             {saveMsg||"💾 サーブ順を保存"}
           </button>
 
@@ -1779,27 +2177,38 @@ function ServeOrderScreen({saved,serveOrders,setServeOrders,onBack}){
 /* ════════════ MATCH HISTORY ════════════ */
 function MatchHistoryScreen({matches,setMatches,onBack}){
   const [filter,setFilter]=useState("all");
+  const [query,setQuery]=useState(EMPTY_SEARCH);
+  const [view,setView]=useState("matches"); // "matches" | "people"
+  const people=view==="people"?buildOpponentStats(matches,query):[];
   const [editId,setEditId]=useState(null);
   const [editData,setEditData]=useState(null);
-  const sorted=[...matches].sort((a,b)=>(b.date||"").localeCompare(a.date||""));
+  const found=matches.filter(m=>matchesSearch(m,query));
+  const searching=Object.values(query).some(Boolean);
+  const sorted=[...found].sort((a,b)=>(b.date||"").localeCompare(a.date||""));
   const calcResult=(games)=>{const w=games.filter(g=>g.self>g.opp).length,l=games.filter(g=>g.self<g.opp).length;return w>l?"win":l>w?"lose":"draw";};
   const filtered=filter==="all"?sorted:sorted.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))===filter;});
-  const totalW=matches.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))==="win";}).length;
-  const totalL=matches.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))==="lose";}).length;
-  const totalD=matches.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))==="draw";}).length;
+  const totalW=found.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))==="win";}).length;
+  const totalL=found.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))==="lose";}).length;
+  const totalD=found.filter(m=>{const gs=m.games||[];return(m.result||(gs.length?calcResult(gs):"draw"))==="draw";}).length;
   const scoreStr=(games)=>games.map(g=>`${g.self}-${g.opp}`).join(" / ");
   const totalScore=(games)=>{const w=games.filter(g=>g.self>g.opp).length,l=games.filter(g=>g.self<g.opp).length;return`${w}-${l}`;};
 
   const deleteMatch=(id)=>{setMatches(p=>p.filter(m=>m.id!==id));if(editId===id){setEditId(null);setEditData(null);}};
-  const startEdit=(m)=>{setEditId(m.id);setEditData({...m,games:[...(m.games||[{self:0,opp:0}])],equipment:{...(m.equipment||defEquip())},opponentEquip:{...(m.opponentEquip||defEquip())},partnerEquip:{...(m.partnerEquip||defEquip())},opponent2Equip:{...(m.opponent2Equip||defEquip())}});};
+  const startEdit=(src)=>{const m=bindPlayers(src);setCheckPlayers(false);setEditId(m.id);setEditData({...m,games:[...(m.games||[{self:0,opp:0}])],equipment:{...(m.equipment||defEquip())},opponentEquip:{...(m.opponentEquip||defEquip())},partnerEquip:{...(m.partnerEquip||defEquip())},opponent2Equip:{...(m.opponent2Equip||defEquip())}});};
   const saveEdit=()=>{
     if(!editData)return;
+    const checked=resolvePlayers([editData],players);
+    if(checked.error){setCheckPlayers(true);return;}
     const gs=editData.games||[];
     const result=gs.some(g=>g.self>0||g.opp>0)?calcResult(gs):editData.result;
-    setMatches(p=>p.map(m=>m.id===editId?{...editData,result}:m));
+    setMatches(p=>p.map(m=>m.id===editId?{...checked.list[0],result}:m));
     setEditId(null);setEditData(null);
   };
   const cancelEdit=()=>{setEditId(null);setEditData(null);};
+  const players=editId!==null?knownPlayers(matches):[];
+  const [checkPlayers,setCheckPlayers]=useState(false);
+  const playerError=checkPlayers&&editData?resolvePlayers([editData],players).error:"";
+  const pickPlayer=(nameKey,equipKey,p)=>setEditData(d=>({...d,[nameKey]:p.name,[equipKey]:pickedEquip(p)}));
   const uf=(field,val)=>setEditData(p=>({...p,[field]:val}));
   const ue=(key,field,val)=>setEditData(p=>({...p,[key]:{...(p[key]||defEquip()),[field]:val}}));
   const ug=(gi,field,val)=>setEditData(p=>({...p,games:p.games.map((g,i)=>i===gi?{...g,[field]:Number(val)||0}:g)}));
@@ -1811,8 +2220,19 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
         <h2 style={{margin:0,fontSize:20,fontWeight:900}}>🏆 試合記録一覧</h2>
       </div>
 
+      <TournamentOptions matches={matches}/>
+      <div style={{display:"flex",gap:4,marginBottom:12}}>
+        {[{k:"matches",l:"📋 試合ごと"},{k:"people",l:"👤 相手ごと"}].map(v=>(
+          <button key={v.k} aria-pressed={view===v.k} onClick={()=>setView(v.k)} style={{...bBtn,fontSize:13,padding:"10px 8px",fontWeight:700,flex:1,
+            background:view===v.k?"rgba(234,179,8,0.2)":"rgba(255,255,255,0.06)",
+            borderBottom:view===v.k?"2px solid #eab308":"2px solid transparent"}}>{v.l}</button>
+        ))}
+      </div>
+      <MatchSearch query={query} setQuery={setQuery} count={view==="people"?people.length:found.length} unit={view==="people"?"人":"件"}/>
+
+      {view==="people"?<OpponentStats people={people} matches={matches} setMatches={setMatches}/>:<>
       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:8,marginBottom:16}}>
-        {[{v:matches.length,l:"全試合",c:"#e2e8f0"},{v:totalW,l:"勝ち",c:"#22c55e"},{v:totalL,l:"負け",c:"#ef4444"},{v:totalD,l:"引分",c:"#94a3b8"}].map(s=>(
+        {[{v:found.length,l:searching?"該当":"全試合",c:"#e2e8f0"},{v:totalW,l:"勝ち",c:"#22c55e"},{v:totalL,l:"負け",c:"#ef4444"},{v:totalD,l:"引分",c:"#94a3b8"}].map(s=>(
           <div key={s.l} style={{...card,padding:"10px 8px",textAlign:"center"}}>
             <div style={{fontSize:20,fontWeight:900,color:s.c}}>{s.v}</div>
             <div style={{fontSize:10,color:"#64748b"}}>{s.l}</div>
@@ -1835,7 +2255,7 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
       {filtered.length===0?(
         <div style={{...card,textAlign:"center",padding:40}}>
           <div style={{fontSize:40,marginBottom:10}}>🏆</div>
-          <div style={{color:"#64748b",fontSize:14}}>{filter==="all"?"試合記録がありません":"該当する試合がありません"}</div>
+          <div style={{color:"#64748b",fontSize:14}}>{filter==="all"&&!searching?"試合記録がありません":"該当する試合がありません"}</div>
         </div>
       ):(
         <div style={{display:"flex",flexDirection:"column",gap:10}}>
@@ -1846,25 +2266,6 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
 
             if(isEditing&&editData){
               const ed=editData;
-              const EquipEdit=({label,color,eqKey})=>{
-                const eq=ed[eqKey]||defEquip();
-                return(
-                  <div style={{marginBottom:8}}>
-                    <span style={{fontSize:11,color,display:"block",marginBottom:3}}>{label}</span>
-                    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:4}}>
-                      <select value={eq.racketType||"シェーク"} onChange={e=>ue(eqKey,"racketType",e.target.value)} style={{...inputStyle,fontSize:11,padding:"4px"}}>
-                        {RACKET_TYPES.map(r=><option key={r} value={r}>{r}</option>)}
-                      </select>
-                      <select value={eq.foreRubber||"裏ソフト"} onChange={e=>ue(eqKey,"foreRubber",e.target.value)} style={{...inputStyle,fontSize:11,padding:"4px"}}>
-                        {RUBBER_TYPES.map(r=><option key={r} value={r}>{r}</option>)}
-                      </select>
-                      <select value={eq.backRubber||"裏ソフト"} onChange={e=>ue(eqKey,"backRubber",e.target.value)} style={{...inputStyle,fontSize:11,padding:"4px"}}>
-                        {RUBBER_TYPES.map(r=><option key={r} value={r}>{r}</option>)}
-                      </select>
-                    </div>
-                  </div>
-                );
-              };
               return(
                 <div key={m.id} style={{...card,padding:14,border:"1px solid rgba(59,130,246,0.4)"}}>
                   <div style={{fontSize:13,fontWeight:700,color:"#3b82f6",marginBottom:10}}>✏️ 編集中</div>
@@ -1873,18 +2274,22 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
                     <button onClick={()=>uf("isDoubles",true)} style={{...bBtn,fontSize:11,padding:"4px 10px",flex:1,background:ed.isDoubles?"rgba(234,179,8,0.3)":"rgba(255,255,255,0.06)",border:ed.isDoubles?"1px solid rgba(234,179,8,0.4)":"1px solid transparent"}}>ダブルス</button>
                   </div>
                   <label style={{display:"flex",flexDirection:"column",gap:3,marginBottom:8}}>
-                    <span style={{fontSize:11,color:"#94a3b8"}}>{ed.isDoubles?"対戦相手①":"対戦相手"}</span>
-                    <input type="text" value={ed.opponent||""} onChange={e=>uf("opponent",e.target.value)} style={inputStyle}/>
+                    <span style={{fontSize:11,color:"#94a3b8"}}>大会名</span>
+                    <input type="text" list={TOURNAMENT_LIST_ID} value={ed.tournament||""} onChange={e=>uf("tournament",e.target.value)} style={inputStyle}/>
                   </label>
+                  <div style={{display:"flex",flexDirection:"column",gap:3,marginBottom:8}}>
+                    <span style={{fontSize:11,color:"#94a3b8"}}>{ed.isDoubles?"対戦相手①":"対戦相手"}</span>
+                    <PlayerNameInput label="対戦相手" players={players} value={ed.opponent||""} eq={ed.opponentEquip} onNew={()=>ue("opponentEquip","playerId",newPlayerId())} onChange={v=>setEditData(d=>changePlayerName(d,"opponent","opponentEquip",v,true))} onPick={p=>pickPlayer("opponent","opponentEquip",p)} style={inputStyle}/>
+                  </div>
                   {ed.isDoubles&&(<>
-                    <label style={{display:"flex",flexDirection:"column",gap:3,marginBottom:8}}>
+                    <div style={{display:"flex",flexDirection:"column",gap:3,marginBottom:8}}>
                       <span style={{fontSize:11,color:"#94a3b8"}}>対戦相手②</span>
-                      <input type="text" value={ed.opponent2||""} onChange={e=>uf("opponent2",e.target.value)} style={inputStyle}/>
-                    </label>
-                    <label style={{display:"flex",flexDirection:"column",gap:3,marginBottom:8}}>
+                      <PlayerNameInput label="対戦相手②" players={players} value={ed.opponent2||""} eq={ed.opponent2Equip} onNew={()=>ue("opponent2Equip","playerId",newPlayerId())} onChange={v=>setEditData(d=>changePlayerName(d,"opponent2","opponent2Equip",v,true))} onPick={p=>pickPlayer("opponent2","opponent2Equip",p)} style={inputStyle}/>
+                    </div>
+                    <div style={{display:"flex",flexDirection:"column",gap:3,marginBottom:8}}>
                       <span style={{fontSize:11,color:"#22c55e"}}>味方</span>
-                      <input type="text" value={ed.partner||""} onChange={e=>uf("partner",e.target.value)} style={inputStyle}/>
-                    </label>
+                      <PlayerNameInput label="味方" players={players} value={ed.partner||""} eq={ed.partnerEquip} onNew={()=>ue("partnerEquip","playerId",newPlayerId())} onChange={v=>setEditData(d=>changePlayerName(d,"partner","partnerEquip",v,true))} onPick={p=>pickPlayer("partner","partnerEquip",p)} style={inputStyle}/>
+                    </div>
                   </>)}
                   <div style={{marginBottom:8}}>
                     <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:4}}>
@@ -1901,14 +2306,15 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
                       </div>
                     ))}
                   </div>
-                  <EquipEdit label="自分の用具" color="#94a3b8" eqKey="equipment"/>
-                  {ed.isDoubles&&<EquipEdit label="味方の用具" color="#22c55e" eqKey="partnerEquip"/>}
-                  <EquipEdit label="相手の用具" color="#f97316" eqKey="opponentEquip"/>
-                  {ed.isDoubles&&<EquipEdit label="相手②の用具" color="#f97316" eqKey="opponent2Equip"/>}
+                  <PlayerFields label="相手の情報" color="#f97316" eq={ed.opponentEquip} onUpdate={(f,v)=>ue("opponentEquip",f,v)}/>
+                  {ed.isDoubles&&<PlayerFields label="相手②の情報" color="#f97316" eq={ed.opponent2Equip} onUpdate={(f,v)=>ue("opponent2Equip",f,v)}/>}
+                  {ed.isDoubles&&<PlayerFields label="味方の情報" color="#22c55e" eq={ed.partnerEquip} onUpdate={(f,v)=>ue("partnerEquip",f,v)}/>}
+                  <PlayerFields own label="自分の用具" color="#94a3b8" eq={ed.equipment} onUpdate={(f,v)=>ue("equipment",f,v)}/>
                   <label style={{display:"flex",flexDirection:"column",gap:3,marginBottom:10}}>
                     <span style={{fontSize:11,color:"#94a3b8"}}>振り返り</span>
                     <textarea value={ed.notes||""} onChange={e=>uf("notes",e.target.value)} rows={2} style={{...taStyle,minHeight:50}}/>
                   </label>
+                  {playerError&&<div role="alert" style={{fontSize:13,color:"#fca5a5",marginBottom:8}}>⚠️ {playerError}</div>}
                   <div style={{display:"flex",gap:8}}>
                     <button onClick={saveEdit} style={{...aBtn,background:"rgba(34,197,94,0.3)",fontSize:13,padding:"8px 16px",fontWeight:700,flex:1}}>✅ 保存</button>
                     <button onClick={cancelEdit} style={{...aBtn,fontSize:13,padding:"8px 16px"}}>キャンセル</button>
@@ -1917,20 +2323,6 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
               );
             }
 
-            const EquipLine=({label,color,eq})=>{
-              if(!eq)return null;
-              return(
-                <div style={{display:"flex",gap:4,flexWrap:"wrap",alignItems:"center"}}>
-                  <span style={{fontSize:9,color,fontWeight:700,minWidth:24}}>{label}</span>
-                  {eq.racketType&&<span style={{fontSize:9,padding:"1px 5px",borderRadius:3,background:"rgba(255,255,255,0.06)",color:"#94a3b8"}}>{eq.racketType}</span>}
-                  <span style={{fontSize:9,padding:"1px 5px",borderRadius:3,background:"rgba(59,130,246,0.12)",color:"#93c5fd"}}>F:{eq.foreRubber||"裏ソフト"}</span>
-                  {(eq.backRubber||"裏ソフト")!=="なし"?
-                    <span style={{fontSize:9,padding:"1px 5px",borderRadius:3,background:"rgba(239,68,68,0.12)",color:"#fca5a5"}}>B:{eq.backRubber||"裏ソフト"}</span>:
-                    <span style={{fontSize:9,padding:"1px 5px",borderRadius:3,background:"rgba(255,255,255,0.06)",color:"#64748b"}}>B:なし</span>
-                  }
-                </div>
-              );
-            };
             return(
               <div key={m.id} style={{...card,padding:14,borderLeft:`3px solid ${rs==="win"?"#22c55e":rs==="lose"?"#ef4444":"#64748b"}`}}>
                 <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:6}}>
@@ -1948,17 +2340,18 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
                     <ConfirmDelete onDelete={()=>deleteMatch(m.id)} size="small"/>
                   </div>
                 </div>
-                <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:6}}>
+                <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:6}}>
                   <span style={{fontSize:12,color:"#64748b"}}>{m.date}</span>
+                  {m.tournament&&<span style={{fontSize:12,color:"#eab308"}}>🏟️ {m.tournament}</span>}
                   {m.isDoubles&&<span style={{fontSize:10,padding:"1px 8px",borderRadius:6,background:"rgba(234,179,8,0.12)",color:"#eab308"}}>ダブルス</span>}
                   {m.isDoubles&&m.partner&&<span style={{fontSize:10,padding:"1px 8px",borderRadius:6,background:"rgba(34,197,94,0.12)",color:"#22c55e"}}>味方: {m.partner}</span>}
                 </div>
                 {gs.length>0&&<div style={{fontSize:12,color:"#94a3b8",marginBottom:6}}>ゲーム: {scoreStr(gs)}</div>}
                 <div style={{display:"flex",flexDirection:"column",gap:2,marginBottom:6}}>
-                  <EquipLine label="自分" color="#94a3b8" eq={m.equipment}/>
-                  <EquipLine label="相手" color="#f97316" eq={m.opponentEquip}/>
-                  {m.isDoubles&&<EquipLine label="味方" color="#22c55e" eq={m.partnerEquip}/>}
-                  {m.isDoubles&&<EquipLine label="相手②" color="#f97316" eq={m.opponent2Equip}/>}
+                  <PlayerTags label="自分" color="#94a3b8" eq={m.equipment}/>
+                  <PlayerTags label="相手" color="#f97316" eq={m.opponentEquip}/>
+                  {m.isDoubles&&<PlayerTags label="味方" color="#22c55e" eq={m.partnerEquip}/>}
+                  {m.isDoubles&&<PlayerTags label="相手②" color="#f97316" eq={m.opponent2Equip}/>}
                 </div>
                 {m.notes&&<div style={{fontSize:12,color:"#cbd5e1",whiteSpace:"pre-wrap",lineHeight:1.6,padding:"8px 10px",borderRadius:8,background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)"}}>{m.notes}</div>}
               </div>
@@ -1966,6 +2359,7 @@ function MatchHistoryScreen({matches,setMatches,onBack}){
           })}
         </div>
       )}
+      </>}
     </div>
   );
 }
@@ -1986,6 +2380,20 @@ function NotesPage({notes,setNotes,title}){
 }
 
 
+function LeaveConfirm({onSave,onDiscard,onCancel}){
+  const b={...aBtn,fontSize:14,padding:"12px 16px",fontWeight:700,width:"100%",minHeight:46,borderRadius:10};
+  return(
+    <div onClick={onCancel} style={{position:"fixed",inset:0,zIndex:1000,background:"rgba(0,0,0,0.65)",display:"flex",alignItems:"center",justifyContent:"center",padding:20}}>
+      <div role="dialog" aria-modal="true" onClick={e=>e.stopPropagation()} style={{background:"#1e293b",border:"1px solid rgba(255,255,255,0.12)",borderRadius:14,padding:20,width:"100%",maxWidth:340,display:"flex",flexDirection:"column",gap:10}}>
+        <div style={{fontSize:16,fontWeight:900,textAlign:"center",marginBottom:6}}>保存していない変更があります</div>
+        <button onClick={onSave} style={{...b,background:"rgba(34,197,94,0.35)"}}>💾 保存して戻る</button>
+        <button onClick={onDiscard} style={{...b,background:"rgba(239,68,68,0.2)",color:"#fca5a5"}}>保存せずに戻る</button>
+        <button onClick={onCancel} style={b}>編集を続ける</button>
+      </div>
+    </div>
+  );
+}
+
 function PersistentApp(){
   const [screen,setScreen]=useState("home");
   const [saved,setSaved]=usePersist(STORAGE_KEYS.saved,[]);
@@ -2001,24 +2409,47 @@ function PersistentApp(){
   const [notes,setNotes]=useState("");
   const [editorTab,setEditorTab]=useState("draw");
 
-  const openNew=()=>{setTitle("");setDrawings([]);setMemos([]);setNotes("");setEditIdx(-1);setEditorTab("draw");setScreen("editor");};
-  const openEdit=(i)=>{const t=saved[i];setTitle(t.title);setDrawings(t.drawings);setMemos(t.memos);setNotes(t.notes||"");setEditIdx(i);setEditorTab("draw");setScreen("editor");};
+  const [baseline,setBaseline]=useState(""); // 最後に開いた・保存した時点の内容
+  const [confirmLeave,setConfirmLeave]=useState(false);
+  const [hasUnsaved,setHasUnsaved]=useState(unsavedData.size>0);
+  useEffect(()=>{onUnsavedChange=setHasUnsaved;return()=>{onUnsavedChange=()=>{};};},[]);
+  const snapshot=(t,d,m,n)=>JSON.stringify([t,d,m,n]);
+  const dirty=screen==="editor"&&snapshot(title,drawings,memos,notes)!==baseline;
+  useEffect(()=>{
+    if(!dirty&&!hasUnsaved)return;
+    const warn=e=>{e.preventDefault();e.returnValue="";};
+    window.addEventListener("beforeunload",warn);
+    return()=>window.removeEventListener("beforeunload",warn);
+  },[dirty,hasUnsaved]);
+
+  const openNew=()=>{setBaseline(snapshot("",[],[],""));setTitle("");setDrawings([]);setMemos([]);setNotes("");setEditIdx(-1);setEditorTab("draw");setScreen("editor");};
+  const openEdit=(i)=>{const t=saved[i];setBaseline(snapshot(t.title,t.drawings,t.memos,t.notes||""));setTitle(t.title);setDrawings(t.drawings);setMemos(t.memos);setNotes(t.notes||"");setEditIdx(i);setEditorTab("draw");setScreen("editor");};
   const [saveMsg,setSaveMsg]=useState("");
   const saveCurrent=()=>{
-    const entry={id:Date.now(),title:title||"新しい戦術",drawings:[...drawings],memos:[...memos],notes,date:today()};
-    if(editIdx>=0){setSaved(p=>p.map((s,i)=>i===editIdx?entry:s));}
-    else{setSaved(p=>[entry,...p]);setEditIdx(0);}
-    setSaveMsg("✅ 保存しました");setTimeout(()=>setSaveMsg(""),2000);
+    // サーブ順がIDで戦術を参照しているため、上書き保存ではIDを変えない
+    const id=editIdx>=0?saved[editIdx].id:Date.now();
+    const entry={id,title:title||"新しい戦術",drawings:[...drawings],memos:[...memos],notes,date:today()};
+    const ok=setSaved(p=>editIdx>=0?p.map((s,i)=>i===editIdx?entry:s):[entry,...p]);
+    if(editIdx<0)setEditIdx(0);
+    if(ok)setBaseline(snapshot(title,drawings,memos,notes));
+    setSaveMsg(ok?"✅ 保存しました":SAVE_NG);setTimeout(()=>setSaveMsg(""),2000);
+    return ok;
   };
+  const leaveEditor=()=>{if(dirty)setConfirmLeave(true);else setScreen("home");};
   const deleteSaved=(i)=>setSaved(p=>p.filter((_,j)=>j!==i));
 
   const bg={minHeight:"100vh",background:"linear-gradient(135deg,#0f172a,#1e293b,#0f172a)",fontFamily:"'Noto Sans JP','Hiragino Kaku Gothic Pro',sans-serif",color:"#e2e8f0",padding:"16px 12px"};
 
   return(
     <div style={bg}>
+      {hasUnsaved&&<div role="alert" style={{maxWidth:650,margin:"0 auto 10px",padding:"10px 14px",borderRadius:10,background:"rgba(239,68,68,0.2)",border:"1px solid rgba(239,68,68,0.5)",fontSize:13,lineHeight:1.6}}>⚠️ 端末に保存できていないデータがあります。このまま閉じると消えます。ホーム画面でデータを書き出すか、不要なデータを削除してください。</div>}
+      {confirmLeave&&<LeaveConfirm
+        onSave={()=>{setConfirmLeave(false);if(saveCurrent())setScreen("home");}}
+        onDiscard={()=>{setConfirmLeave(false);setScreen("home");}}
+        onCancel={()=>setConfirmLeave(false)}/>}
       {screen==="home"&&<HomeScreen onNew={openNew} onGallery={()=>setScreen("gallery")} onLog={()=>setScreen("log")} onEquip={()=>setScreen("equip")} onMatchHistory={()=>setScreen("matchHistory")} saved={saved} setSaved={setSaved} logs={logs} setLogs={setLogs} matches={matches} setMatches={setMatches} presets={presets} setPresets={setPresets} equipment={equipment} setEquipment={setEquipment} serveOrders={serveOrders} setServeOrders={setServeOrders}/>}
       {screen==="gallery"&&<GalleryScreen saved={saved} onBack={()=>setScreen("home")} onOpen={openEdit} onDelete={deleteSaved} onServeOrder={()=>setScreen("serve")}/>}
-      {screen==="log"&&<LogScreen logs={logs} setLogs={setLogs} matches={matches} setMatches={setMatches} presets={presets} setPresets={setPresets} onBack={()=>setScreen("home")}/>}
+      {screen==="log"&&<LogScreen equipment={equipment} logs={logs} setLogs={setLogs} matches={matches} setMatches={setMatches} presets={presets} setPresets={setPresets} onBack={()=>setScreen("home")}/>}
       {screen==="equip"&&<EquipScreen equipment={equipment} setEquipment={setEquipment} logs={logs} onBack={()=>setScreen("home")}/>}
       {screen==="serve"&&<ServeOrderScreen saved={saved} serveOrders={serveOrders} setServeOrders={setServeOrders} onBack={()=>setScreen("gallery")}/>}
       {screen==="matchHistory"&&<MatchHistoryScreen matches={matches} setMatches={setMatches} onBack={()=>setScreen("home")}/>}
@@ -2026,7 +2457,7 @@ function PersistentApp(){
         <>
           <div style={{maxWidth:650,margin:"0 auto 6px",paddingTop:"env(safe-area-inset-top,0px)"}}>
             <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:6}}>
-              <button onClick={()=>setScreen("home")} style={{...aBtn,fontSize:13,padding:"8px 14px",minHeight:40,flexShrink:0}}>← 戻る</button>
+              <button onClick={leaveEditor} style={{...aBtn,fontSize:13,padding:"8px 14px",minHeight:40,flexShrink:0}}>← 戻る</button>
               <input type="text" value={title} onChange={e=>setTitle(e.target.value)} placeholder="タイトルを入力" style={{...inputStyle,flex:1,fontSize:14,fontWeight:700,textAlign:"center",minWidth:0,padding:"8px 10px"}}/>
             </div>
           </div>
@@ -2038,7 +2469,7 @@ function PersistentApp(){
           {editorTab==="draw"&&<DrawPage drawings={drawings} setDrawings={setDrawings} memos={memos} setMemos={setMemos}/>}
           {editorTab==="notes"&&<NotesPage notes={notes} setNotes={setNotes} title={title}/>}
           <div style={{maxWidth:650,margin:"16px auto 0",display:"flex",flexDirection:"column",gap:8}}>
-            <button onClick={saveCurrent} style={{...aBtn,background:saveMsg?"rgba(34,197,94,0.5)":"rgba(34,197,94,0.3)",fontSize:15,padding:"12px 20px",fontWeight:700,width:"100%",minHeight:48,borderRadius:12,transition:"all 0.3s"}}>{saveMsg||"💾 保存する"}</button>
+            <button onClick={saveCurrent} style={{...aBtn,background:saveBg(saveMsg),fontSize:15,padding:"12px 20px",fontWeight:700,width:"100%",minHeight:48,borderRadius:12,transition:"all 0.3s"}}>{saveMsg||"💾 保存する"}</button>
             <ShareButton title={title} drawings={drawings} memos={memos} notes={notes}/>
           </div>
         </>
